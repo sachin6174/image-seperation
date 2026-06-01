@@ -53,6 +53,15 @@ def robust_move(src: Path, dst: Path):
                 raise
             time.sleep(0.2)
 
+def is_safe_path(base_dir: Path, path: Path) -> bool:
+    """Verifies that a target path resides strictly within the base_dir to prevent path traversal."""
+    try:
+        base = os.path.abspath(base_dir)
+        target = os.path.abspath(path)
+        return target.startswith(base + os.sep) or target == base
+    except Exception:
+        return False
+
 def enhance_image(img: np.ndarray) -> np.ndarray:
     """Applies CLAHE (Contrast Limited Adaptive Histogram Equalization) and sharpening to improve face detection."""
     if img is None:
@@ -1028,10 +1037,18 @@ def make_handler(output_path: Path):
                     from_cat = data.get('from')
                     to_cat = data.get('to')
                     
+                    # Security Validation: Prevent Directory Traversal Attacks
+                    allowed_cats = {'male', 'female', 'both_male_and_female', 'no_human_face', 'uncertain'}
+                    if from_cat not in allowed_cats or to_cat not in allowed_cats:
+                        raise ValueError("Access Denied: Invalid Category Name")
+                        
                     src = output_path / from_cat / filename
                     dst_dir = output_path / to_cat
                     dst_dir.mkdir(parents=True, exist_ok=True)
                     dst = dst_dir / filename
+                    
+                    if not is_safe_path(output_path, src) or not is_safe_path(output_path, dst):
+                        raise PermissionError("Access Denied: Path Traversal Attempt Detected")
                     
                     # Prevent false collision triggers when moving to the same category
                     if src.resolve() == dst.resolve():
