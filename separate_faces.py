@@ -1033,6 +1033,18 @@ def make_handler(output_path: Path):
                     dst_dir.mkdir(parents=True, exist_ok=True)
                     dst = dst_dir / filename
                     
+                    # Prevent false collision triggers when moving to the same category
+                    if src.resolve() == dst.resolve():
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Access-Control-Allow-Origin', '*')
+                        self.end_headers()
+                        self.wfile.write(json.dumps({
+                            'status': 'success', 
+                            'new_path': f"{to_cat}/{filename}"
+                        }).encode('utf-8'))
+                        return
+                    
                     # Handle name collisions gracefully
                     if dst.exists():
                         stem = dst.stem
