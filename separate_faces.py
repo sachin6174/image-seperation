@@ -1304,7 +1304,7 @@ def main():
                                 'detector': "Loaded from cache",
                                 'faces_found': 1 if cat in ['male', 'female', 'uncertain'] else (2 if cat == 'both_male_and_female' else 0),
                                 'details': f"Pre-sorted in {cat}."
-                             })
+                            })
             # Re-generate HTML
             report_path = output_path / "summary_report.html"
             generate_html_report(report_path, stats, files_records)
