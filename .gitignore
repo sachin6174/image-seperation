@@ -1,1 +1,28 @@
+# OS Files
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Project backups
+*.bak
+separate_faces.py.bak
+
+# Image Separation Outputs
+male/
+female/
+both_male_and_female/
+no_human_face/
+uncertain/
+summary_report.html
+
+# Previous/extracted folders
 youtube_extraction/
