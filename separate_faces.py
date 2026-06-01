@@ -37,7 +37,7 @@ def robust_move(src: Path, dst: Path):
         try:
             shutil.move(str(src), str(dst))
             return
-        except PermissionError as e:
+        except PermissionError:
             if attempt == 4:
                 # Try fallback: copy then delete with a tiny delay
                 try:
@@ -46,11 +46,11 @@ def robust_move(src: Path, dst: Path):
                     os.remove(str(src))
                     return
                 except Exception:
-                    raise e
+                    raise
             time.sleep(0.2)  # Wait for process locks to release
-        except Exception as e:
+        except Exception:
             if attempt == 4:
-                raise e
+                raise
             time.sleep(0.2)
 
 def enhance_image(img: np.ndarray) -> np.ndarray:
