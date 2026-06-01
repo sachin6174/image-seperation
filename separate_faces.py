@@ -23,6 +23,36 @@ def load_image(path: Path) -> np.ndarray:
         print(f"Error loading image {path.name}: {e}")
         return None
 
+def robust_move(src: Path, dst: Path):
+    """Moves a file robustly, handling Windows locks, permissions, and cross-device limits."""
+    if not src.exists():
+        raise FileNotFoundError(f"Source file does not exist: {src}")
+    
+    # If src and dst are the same, do nothing
+    if src.resolve() == dst.resolve():
+        return
+        
+    # Try standard move first
+    for attempt in range(5):
+        try:
+            shutil.move(str(src), str(dst))
+            return
+        except PermissionError as e:
+            if attempt == 4:
+                # Try fallback: copy then delete with a tiny delay
+                try:
+                    shutil.copy2(str(src), str(dst))
+                    time.sleep(0.1)
+                    os.remove(str(src))
+                    return
+                except Exception:
+                    raise e
+            time.sleep(0.2)  # Wait for process locks to release
+        except Exception as e:
+            if attempt == 4:
+                raise e
+            time.sleep(0.2)
+
 def enhance_image(img: np.ndarray) -> np.ndarray:
     """Applies CLAHE (Contrast Limited Adaptive Histogram Equalization) and sharpening to improve face detection."""
     if img is None:
@@ -1015,7 +1045,7 @@ def make_handler(output_path: Path):
                                 break
                             i += 1
                             
-                    shutil.move(str(src), str(dst))
+                    robust_move(src, dst)
                     print(f"[Live Server] Reclassified: {filename} ({from_cat} -> {to_cat})")
                     
                     # Dynamically update the summary report on disk
@@ -1230,7 +1260,7 @@ def main():
             # Move or Copy file
             try:
                 if args.mode == "move":
-                    shutil.move(str(fpath), str(dest_file))
+                    robust_move(fpath, dest_file)
                 else:
                     shutil.copy2(str(fpath), str(dest_file))
             except Exception as e:
@@ -1241,7 +1271,7 @@ def main():
             # We want the relative path from the output folder for the HTML display
             rel_path = f"{category}/{dest_file.name}"
             files_records.append({
-                'filename': fpath.name,
+                'filename': dest_file.name,
                 'rel_path': rel_path,
                 'category': category,
                 'detector': detector_used,
