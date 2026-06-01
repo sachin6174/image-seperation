@@ -14,7 +14,7 @@ from deepface import DeepFace
 SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tiff', '.tif'}
 
 def load_image(path: Path) -> np.ndarray:
-    """Robust image loading that handles spaces and unicode characters on macOS."""
+    """Robust image loading that handles spaces and unicode characters on macOS/Windows."""
     try:
         data = np.fromfile(str(path), dtype=np.uint8)
         img = cv2.imdecode(data, cv2.IMREAD_COLOR)
@@ -23,10 +23,43 @@ def load_image(path: Path) -> np.ndarray:
         print(f"Error loading image {path.name}: {e}")
         return None
 
-def analyze_image_faces(img: np.ndarray, img_path: Path, detector: str) -> list:
-    """Analyze faces in the image using a specific detector backend."""
+def enhance_image(img: np.ndarray) -> np.ndarray:
+    """Applies CLAHE (Contrast Limited Adaptive Histogram Equalization) and sharpening to improve face detection."""
+    if img is None:
+        return None
     try:
-        # We pass the loaded numpy image directly to DeepFace
+        # Convert to LAB color space to isolate brightness (L channel)
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        
+        # Apply CLAHE to the L channel
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        cl = clahe.apply(l)
+        
+        # Merge back and convert to BGR
+        enhanced_lab = cv2.merge((cl, a, b))
+        enhanced_bgr = cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
+        
+        # Apply a subtle unsharp mask to improve features
+        gaussian = cv2.GaussianBlur(enhanced_bgr, (0, 0), 2.0)
+        sharpened = cv2.addWeighted(enhanced_bgr, 1.5, gaussian, -0.5, 0)
+        return sharpened
+    except Exception:
+        return img
+
+def rotate_image(img: np.ndarray, angle: int) -> np.ndarray:
+    """Rotates image by 90, 180, or 270 degrees clockwise."""
+    if angle == 90:
+        return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+    elif angle == 180:
+        return cv2.rotate(img, cv2.ROTATE_180)
+    elif angle == 270:
+        return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return img
+
+def _run_deepface_analyze(img: np.ndarray, detector: str) -> list:
+    """Helper to run the DeepFace analyze call safely."""
+    try:
         results = DeepFace.analyze(
             img_path=img,
             actions=['gender'],
@@ -35,29 +68,59 @@ def analyze_image_faces(img: np.ndarray, img_path: Path, detector: str) -> list:
             align=True,
             expand_percentage=15
         )
-        
         # Normalize result to list of dicts
         if isinstance(results, dict):
             results = [results]
         return results
     except ValueError as e:
-        # Check if the error is due to face not detected
         err_msg = str(e).lower()
         if "face could not be detected" in err_msg or "face not found" in err_msg:
             return []
         raise e
-    except Exception as e:
-        # Other potential runtime errors
+    except Exception:
         return []
+
+def analyze_image_faces(img: np.ndarray, img_path: Path, detector: str) -> tuple:
+    """
+    Analyze faces in the image using a specific detector backend.
+    Checks original, enhanced, and rotated variations to maximize accuracy.
+    Returns: (results_list, angle_used)
+    """
+    # 1. Standard pass
+    results = _run_deepface_analyze(img, detector)
+    if len(results) > 0:
+        return results, 0
+        
+    # 2. Enhanced image pass
+    enhanced = enhance_image(img)
+    results = _run_deepface_analyze(enhanced, detector)
+    if len(results) > 0:
+        return results, 0
+        
+    # 3. Rotation fallbacks (90, 180, 270 degrees)
+    for angle in [90, 180, 270]:
+        rotated = rotate_image(img, angle)
+        results = _run_deepface_analyze(rotated, detector)
+        if len(results) > 0:
+            return results, angle
+            
+        # 4. Rotated + Enhanced
+        rotated_enhanced = enhance_image(rotated)
+        results = _run_deepface_analyze(rotated_enhanced, detector)
+        if len(results) > 0:
+            return results, angle
+            
+    return [], 0
 
 def classify_gender_composition(results: list, min_face_size: int, min_face_conf: float, gender_threshold: float, strict: bool) -> tuple:
     """
     Classify the gender composition of the detected faces.
-    Returns: (male_count, female_count, ignored_count)
+    Returns: (male_count, female_count, ignored_count, uncertain_count)
     """
     males = 0
     females = 0
     ignored = 0
+    uncertain = 0
     
     for face in results:
         # 1. Check face dimensions to ignore tiny background noise/faces
@@ -85,10 +148,14 @@ def classify_gender_composition(results: list, min_face_size: int, min_face_conf
                 man_prob = float(v)
                 
         # 4. Apply confidence threshold
+        max_prob = max(woman_prob, man_prob)
         if woman_prob >= gender_threshold:
             females += 1
         elif man_prob >= gender_threshold:
             males += 1
+        elif max_prob >= 50.0:
+            # Borderline classification (e.g. between 50% and gender_threshold)
+            uncertain += 1
         else:
             # Low confidence split
             if not strict:
@@ -100,7 +167,7 @@ def classify_gender_composition(results: list, min_face_size: int, min_face_conf
             else:
                 ignored += 1
                 
-    return males, females, ignored
+    return males, females, ignored, uncertain
 
 def generate_html_report(report_path: Path, stats: dict, files_records: list):
     """Generates a premium glassmorphism HTML gallery and dashboard for visual verification."""
@@ -122,14 +189,16 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
             'male': 'badge-male',
             'female': 'badge-female',
             'both_male_and_female': 'badge-both',
-            'no_human_face': 'badge-noface'
+            'no_human_face': 'badge-noface',
+            'uncertain': 'badge-uncertain'
         }.get(category, 'badge-neutral')
         
         category_name = {
             'male': 'Male Only',
             'female': 'Female Only',
             'both_male_and_female': 'Both Genders',
-            'no_human_face': 'No Face'
+            'no_human_face': 'No Face',
+            'uncertain': 'Uncertain'
         }.get(category, category)
 
         card = f"""
@@ -174,6 +243,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
             --female-color: #ec4899;
             --both-color: #10b981;
             --noface-color: #64748b;
+            --uncertain-color: #f59e0b;
         }}
 
         * {{
@@ -220,7 +290,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
 
         .stats-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
             gap: 1.25rem;
             max-width: 1400px;
             margin: 0 auto 2.5rem auto;
@@ -256,6 +326,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
         .stat-card.stat-female::before {{ background: var(--female-color); }}
         .stat-card.stat-both::before {{ background: var(--both-color); }}
         .stat-card.stat-noface::before {{ background: var(--noface-color); }}
+        .stat-card.stat-uncertain::before {{ background: var(--uncertain-color); }}
 
         .stat-card:hover {{
             transform: translateY(-5px);
@@ -411,6 +482,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
         .badge-female {{ background: rgba(236, 72, 153, 0.85); color: #fff; }}
         .badge-both {{ background: rgba(16, 185, 129, 0.85); color: #fff; }}
         .badge-noface {{ background: rgba(100, 116, 139, 0.85); color: #fff; }}
+        .badge-uncertain {{ background: rgba(245, 158, 11, 0.85); color: #fff; box-shadow: 0 0 10px rgba(245, 158, 11, 0.5); }}
 
         .card-details {{
             padding: 1.25rem;
@@ -621,6 +693,10 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
             <h2>{stats['no_face']}</h2>
             <span class="label">No Face</span>
         </div>
+        <div class="stat-card stat-uncertain">
+            <h2>{stats.get('uncertain', 0)}</h2>
+            <span class="label">Uncertain</span>
+        </div>
     </div>
 
     <div class="controls-container">
@@ -630,6 +706,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
             <button class="btn" onclick="filterCategory('female')">Female Only</button>
             <button class="btn" onclick="filterCategory('both_male_and_female')">Both Genders</button>
             <button class="btn" onclick="filterCategory('no_human_face')">No Human Face</button>
+            <button class="btn" onclick="filterCategory('uncertain')">Uncertain</button>
         </div>
         <div class="search-wrapper">
             <input type="text" id="searchInput" class="search-input" placeholder="Search by image filename..." oninput="handleSearch()" />
@@ -649,6 +726,7 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
         <button onclick="reclassifyImage('female')">🔴 Female Only</button>
         <button onclick="reclassifyImage('both_male_and_female')">🟢 Both Genders</button>
         <button onclick="reclassifyImage('no_human_face')">⚫ No Human Face</button>
+        <button onclick="reclassifyImage('uncertain')">🟠 Uncertain</button>
     </div>
 
     <div id="lightbox" class="lightbox" onclick="closeLightbox()">
@@ -748,14 +826,15 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
                     activeCardElement.setAttribute('data-category', toCat);
                     
                     const badge = activeCardElement.querySelector('.category-badge');
-                    const badgeClasses = ['badge-male', 'badge-female', 'badge-both', 'badge-noface'];
+                    const badgeClasses = ['badge-male', 'badge-female', 'badge-both', 'badge-noface', 'badge-uncertain'];
                     badgeClasses.forEach(c => badge.classList.remove(c));
                     
                     const classMap = {{
                         'male': 'badge-male',
                         'female': 'badge-female',
                         'both_male_and_female': 'badge-both',
-                        'no_human_face': 'badge-noface'
+                        'no_human_face': 'badge-noface',
+                        'uncertain': 'badge-uncertain'
                     }};
                     badge.classList.add(classMap[toCat]);
                     
@@ -763,7 +842,8 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
                         'male': 'Male Only',
                         'female': 'Female Only',
                         'both_male_and_female': 'Both Genders',
-                        'no_human_face': 'No Face'
+                        'no_human_face': 'No Face',
+                        'uncertain': 'Uncertain'
                     }};
                     badge.textContent = nameMap[toCat];
                     
@@ -795,7 +875,8 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
                 'male': '.stat-male h2',
                 'female': '.stat-female h2',
                 'both_male_and_female': '.stat-both h2',
-                'no_human_face': '.stat-noface h2'
+                'no_human_face': '.stat-noface h2',
+                'uncertain': '.stat-uncertain h2'
             }};
             
             const fromElem = document.querySelector(classMap[from]);
@@ -848,8 +929,8 @@ def generate_html_report(report_path: Path, stats: dict, files_records: list):
 
 def reconstruct_and_save_report(output_path: Path):
     """Reconstruct files_records and stats by scanning sorted subfolders, then overwrite summary_report.html on disk."""
-    categories = ['male', 'female', 'both_male_and_female', 'no_human_face']
-    stats = {'total': 0, 'male': 0, 'female': 0, 'both': 0, 'no_face': 0}
+    categories = ['male', 'female', 'both_male_and_female', 'no_human_face', 'uncertain']
+    stats = {'total': 0, 'male': 0, 'female': 0, 'both': 0, 'no_face': 0, 'uncertain': 0}
     files_records = []
     
     for cat in categories:
@@ -862,6 +943,7 @@ def reconstruct_and_save_report(output_path: Path):
                     elif cat == 'female': stats['female'] += 1
                     elif cat == 'both_male_and_female': stats['both'] += 1
                     elif cat == 'no_human_face': stats['no_face'] += 1
+                    elif cat == 'uncertain': stats['uncertain'] += 1
                     
                     if cat == 'male':
                         details = "Detected 1 male face(s)."
@@ -872,6 +954,9 @@ def reconstruct_and_save_report(output_path: Path):
                     elif cat == 'both_male_and_female':
                         details = "Detected male and female faces."
                         faces_found = 2
+                    elif cat == 'uncertain':
+                        details = "Borderline face detected; gender classification uncertain."
+                        faces_found = 1
                     else:
                         details = "No human faces passed the size or confidence threshold."
                         faces_found = 0
@@ -979,7 +1064,7 @@ def main():
     output_path = Path(args.output).expanduser().resolve() if args.output else input_path
     
     # Establish targets
-    categories = ['male', 'female', 'both_male_and_female', 'no_human_face']
+    categories = ['male', 'female', 'both_male_and_female', 'no_human_face', 'uncertain']
     for cat in categories:
         (output_path / cat).mkdir(parents=True, exist_ok=True)
         
@@ -1010,12 +1095,12 @@ def main():
         print("Nothing to process! Exiting.")
         sys.exit(0)
         
-    stats = {'total': 0, 'male': 0, 'female': 0, 'both': 0, 'no_face': 0}
+    stats = {'total': 0, 'male': 0, 'female': 0, 'both': 0, 'no_face': 0, 'uncertain': 0}
     files_records = []
     
     # State for visual similarity caching
     prev_img = None
-    prev_males, prev_females, prev_ignored = 0, 0, 0
+    prev_males, prev_females, prev_ignored, prev_uncertain = 0, 0, 0, 0
     prev_detector_used = "RetinaFace"
     prev_results = []
     
@@ -1049,20 +1134,25 @@ def main():
                     pass
             
             if is_similar:
-                males, females, ignored = prev_males, prev_females, prev_ignored
+                males, females, ignored, uncertain = prev_males, prev_females, prev_ignored, prev_uncertain
                 detector_used = prev_detector_used
                 results = prev_results
             else:
                 # 1. Primary Analysis: RetinaFace
-                results = analyze_image_faces(img, fpath, 'retinaface')
+                results, angle_used = analyze_image_faces(img, fpath, 'retinaface')
+                if angle_used > 0:
+                    detector_used = f"RetinaFace (Rotated {angle_used}°)"
                 
                 # 2. Secondary Analysis: MTCNN (Fallback if RetinaFace found no faces and fallback isn't disabled)
                 if len(results) == 0 and not args.no_fallback:
                     print(" -> RetinaFace found no faces. Attempting MTCNN fallback...")
-                    results = analyze_image_faces(img, fpath, 'mtcnn')
-                    detector_used = "MTCNN" if len(results) > 0 else "RetinaFace"
+                    results, angle_used = analyze_image_faces(img, fpath, 'mtcnn')
+                    if angle_used > 0:
+                        detector_used = f"MTCNN (Rotated {angle_used}°)"
+                    else:
+                        detector_used = "MTCNN" if len(results) > 0 else "RetinaFace"
                     
-                males, females, ignored = classify_gender_composition(
+                males, females, ignored, uncertain = classify_gender_composition(
                     results, 
                     args.min_face_size, 
                     args.confidence, 
@@ -1071,14 +1161,14 @@ def main():
                 )
                 
                 # 3. Optional Flip-check Consistency
-                if args.flip_check and (males > 0 or females > 0):
+                if args.flip_check and (males > 0 or females > 0 or uncertain > 0):
                     # Run same checks on flipped image to verify accuracy
                     flipped_img = cv2.flip(img, 1)
-                    f_results = analyze_image_faces(flipped_img, fpath, 'retinaface')
+                    f_results, f_angle = analyze_image_faces(flipped_img, fpath, 'retinaface')
                     if len(f_results) == 0 and not args.no_fallback:
-                        f_results = analyze_image_faces(flipped_img, fpath, 'mtcnn')
+                        f_results, f_angle = analyze_image_faces(flipped_img, fpath, 'mtcnn')
                         
-                    fm, ff, _ = classify_gender_composition(
+                    fm, ff, _, fu = classify_gender_composition(
                         f_results, 
                         args.min_face_size, 
                         args.confidence, 
@@ -1087,17 +1177,21 @@ def main():
                     )
                     
                     # If mismatch, report as warning or drop to uncertain / no human face in strict
-                    if fm != males or ff != females:
-                        print(f" -> [Consistency Warning] Original (M:{males}, F:{females}) != Flipped (M:{fm}, F:{ff})")
+                    if fm != males or ff != females or fu != uncertain:
+                        print(f" -> [Consistency Warning] Original (M:{males}, F:{females}, U:{uncertain}) != Flipped (M:{fm}, F:{ff}, U:{fu})")
                         if args.strict:
                             # In strict mode, mismatch drops the image to a lower confidence bucket
-                            males, females = 0, 0
+                            males, females, uncertain = 0, 0, 0
                         else:
                             # Average or rely on the primary pass
                             pass
                         
             # Decide category
-            if males > 0 and females > 0:
+            if uncertain > 0:
+                category = 'uncertain'
+                stats['uncertain'] += 1
+                details = f"Detected {uncertain} borderline face(s) (uncertain classification)."
+            elif males > 0 and females > 0:
                 category = 'both_male_and_female'
                 stats['both'] += 1
                 details = f"Detected {males} male(s) and {females} female(s)."
@@ -1151,7 +1245,7 @@ def main():
                 'rel_path': rel_path,
                 'category': category,
                 'detector': detector_used,
-                'faces_found': males + females,
+                'faces_found': males + females + uncertain,
                 'details': details
             })
             
@@ -1160,6 +1254,7 @@ def main():
             prev_males = males
             prev_females = females
             prev_ignored = ignored
+            prev_uncertain = uncertain
             prev_detector_used = detector_used
             prev_results = results
             
@@ -1177,6 +1272,7 @@ def main():
         print(f"    Female Only:         {stats['female']}")
         print(f"    Both Genders:        {stats['both']}")
         print(f"    No Face:             {stats['no_face']}")
+        print(f"    Uncertain:           {stats['uncertain']}")
         print(f"    Time Elapsed:        {elapsed:.2f}s ({elapsed/max(1, stats['total']):.2f}s/img)")
         print("=" * 60)
         
@@ -1199,15 +1295,16 @@ def main():
                             elif cat == 'female': stats['female'] += 1
                             elif cat == 'both_male_and_female': stats['both'] += 1
                             elif cat == 'no_human_face': stats['no_face'] += 1
+                            elif cat == 'uncertain': stats['uncertain'] += 1
                             
                             files_records.append({
                                 'filename': f.name,
                                 'rel_path': f"{cat}/{f.name}",
                                 'category': cat,
                                 'detector': "Loaded from cache",
-                                'faces_found': 1 if cat in ['male', 'female'] else (2 if cat == 'both_male_and_female' else 0),
+                                'faces_found': 1 if cat in ['male', 'female', 'uncertain'] else (2 if cat == 'both_male_and_female' else 0),
                                 'details': f"Pre-sorted in {cat}."
-                            })
+                             })
             # Re-generate HTML
             report_path = output_path / "summary_report.html"
             generate_html_report(report_path, stats, files_records)
