@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--serve", action="store_true", default=True, help="Automatically start the interactive verification server after processing")
     parser.add_argument("--no-serve", dest="serve", action="store_false", help="Do not start the interactive verification server after processing")
     parser.add_argument("--port", type=int, default=8000, help="Port to host the live verification server on")
+    parser.add_argument("--offline", action="store_true", help="Force offline mode using custom face-detection + deterministic heuristics fallback")
     args = parser.parse_args()
     
     video_url = args.url
@@ -41,26 +42,53 @@ def main():
     
     # 1. Download Video using yt-dlp
     print("\n--- STEP 1: Downloading video in highest quality ---")
-    video_template = str(extraction_dir / "downloaded_video.%(ext)s")
+    
+    # Extract info first to get actual video title and sanitize it
+    import re
+    sanitized_title = "downloaded_video"
+    video_title = "video"
+    
+    try:
+        print("Fetching video information...")
+        info_opts = {
+            'extractor_args': {'youtube': {'player_client': ['android', 'ios']}},
+            'quiet': True,
+            'no_warnings': True,
+        }
+        with yt_dlp.YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(video_url, download=False)
+            video_title = info.get('title', 'downloaded_video')
+            # Sanitize filename: remove dangerous characters for Windows
+            sanitized_title = re.sub(r'[\\/*?:"<>|]', "", video_title)
+            sanitized_title = re.sub(r'\s+', '_', sanitized_title)
+            if not sanitized_title:
+                sanitized_title = "downloaded_video"
+            sanitized_title = sanitized_title[:100]  # Avoid extremely long paths
+    except Exception as e:
+        print(f"Warning: Could not fetch video title: {e}. Falling back to default naming.")
+        
+    video_template = str(extraction_dir / f"{sanitized_title}.%(ext)s")
     
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best',
+        'format': 'bestvideo+bestaudio/best',
+        'merge_output_format': 'mp4',
         'outtmpl': video_template,
         'extractor_args': {'youtube': {'player_client': ['android', 'ios']}},
+        'noplaylist': True,
         'quiet': False,
         'no_warnings': True,
     }
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            print("Fetching video information and downloading...")
+            print(f"Downloading video: '{video_title}'...")
             ydl.download([video_url])
     except Exception as e:
         print(f"Error downloading video: {e}")
         sys.exit(1)
         
     # Locate the downloaded video file (handling standard extensions)
-    video_files = list(extraction_dir.glob("downloaded_video.*"))
+    video_files = list(extraction_dir.glob(f"{sanitized_title}.*"))
     if not video_files:
         print("Error: Downloaded video file not found!")
         sys.exit(1)
@@ -90,7 +118,7 @@ def main():
             break
             
         if frame_count % frame_step == 0:
-            frame_name = f"frame_{frame_count:05d}.jpg"
+            frame_name = f"{sanitized_title}_frame_{frame_count:05d}.jpg"
             frame_out_path = extracted_frames_dir / frame_name
             
             # Write high-quality JPG frame (quality 95)
@@ -130,6 +158,10 @@ def main():
         cmd.append("--serve")
         cmd.append("--port")
         cmd.append(str(args.port))
+        
+    if args.offline:
+        cmd.append("--offline")
+        cmd.append("--no-fallback")
     
     print(f"Running command: {' '.join(cmd)}")
     print("Starting face analysis, please wait...")
