@@ -146,7 +146,7 @@ def get_yolov8_model(weights_path: str = "yolov8n-face.pt"):
         weights_file = Path(weights_path)
         if not weights_file.exists():
             print(f" -> YOLOv8 face weights ('{weights_path}') not found. Downloading...")
-            url = "https://github.com/lindevs/yolov8-face/releases/download/v1.0.0/yolov8n-face.pt"
+            url = "https://huggingface.co/ElenaRyumina/MASAI_models/resolve/main/yolov8n-face.pt"
             try:
                 req = urllib.request.Request(
                     url, 
@@ -202,6 +202,8 @@ def _run_yolov8_analyze(img: np.ndarray) -> list:
                 y2_exp = min(h_img, y2 + h_expand)
                 
                 cropped_face = img[y1_exp:y2_exp, x1_exp:x2_exp]
+                if cropped_face is None or cropped_face.size == 0 or cropped_face.shape[0] == 0 or cropped_face.shape[1] == 0:
+                    continue
                 
                 try:
                     analysis = DeepFace.analyze(
@@ -209,7 +211,7 @@ def _run_yolov8_analyze(img: np.ndarray) -> list:
                         actions=['gender'],
                         enforce_detection=False,
                         detector_backend='skip',
-                        align=True
+                        align=False
                     )
                     
                     if isinstance(analysis, dict):
